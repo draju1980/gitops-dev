@@ -1,0 +1,401 @@
+---
+environments:
+  default:
+    values:
+      - clusterName: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clustername" }}
+        clusterDomain: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clusterdomain" }}
+        jwtSecret: {{ `ref+vault://secret/gitops/dev/taskflow#/JWT_SECRET` }}
+        postgresUser: {{ `ref+vault://secret/gitops/dev/taskflow#/POSTGRES_USER` }}
+        postgresPassword: {{ `ref+vault://secret/gitops/dev/taskflow#/POSTGRES_PASSWORD` }}
+        postgresDatabase: {{ `ref+vault://secret/gitops/dev/taskflow#/POSTGRES_DB` }}
+
+---
+releases:
+  - name: taskflow
+    namespace: taskflow
+    forceNamespace: taskflow
+    chart: "git::https://github.com/draju1980/helm-charts.git@raw?ref=master"
+    values:
+      - resources:
+          # TaskFlow Secrets
+          - apiVersion: v1
+            kind: Secret
+            metadata:
+              name: taskflow-secrets
+              namespace: taskflow
+            type: Opaque
+            stringData:
+              jwt-secret: {{ .Values.jwtSecret | quote }}
+              postgres-user: {{ .Values.postgresUser | quote }}
+              postgres-password: {{ .Values.postgresPassword | quote }}
+              postgres-db: {{ .Values.postgresDatabase | quote }}
+
+          # PostgreSQL Database
+          - apiVersion: v1
+            kind: PersistentVolumeClaim
+            metadata:
+              name: postgres-data
+              namespace: taskflow
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              storageClassName: local-path
+              resources:
+                requests:
+                  storage: 2Gi
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: postgres
+              namespace: taskflow
+              labels:
+                app: taskflow
+                component: postgres
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: taskflow
+                  component: postgres
+              template:
+                metadata:
+                  labels:
+                    app: taskflow
+                    component: postgres
+                spec:
+                  containers:
+                    - name: postgres
+                      image: postgres:15-alpine
+                      ports:
+                        - containerPort: 5432
+                          name: postgres
+                      env:
+                        - name: POSTGRES_USER
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-user
+                        - name: POSTGRES_PASSWORD
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-password
+                        - name: POSTGRES_DB
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-db
+                        - name: PGDATA
+                          value: /var/lib/postgresql/data/pgdata
+                      readinessProbe:
+                        exec:
+                          command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\""]
+                        initialDelaySeconds: 5
+                        periodSeconds: 10
+                      livenessProbe:
+                        exec:
+                          command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\""]
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      resources:
+                        requests:
+                          cpu: 50m
+                          memory: 128Mi
+                        limits:
+                          cpu: 500m
+                          memory: 512Mi
+                      volumeMounts:
+                        - name: data
+                          mountPath: /var/lib/postgresql/data
+                  volumes:
+                    - name: data
+                      persistentVolumeClaim:
+                        claimName: postgres-data
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: postgres
+              namespace: taskflow
+            spec:
+              type: ClusterIP
+              selector:
+                app: taskflow
+                component: postgres
+              ports:
+                - name: postgres
+                  port: 5432
+                  targetPort: 5432
+
+          # Redis Cache
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: redis
+              namespace: taskflow
+              labels:
+                app: taskflow
+                component: redis
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: taskflow
+                  component: redis
+              template:
+                metadata:
+                  labels:
+                    app: taskflow
+                    component: redis
+                spec:
+                  containers:
+                    - name: redis
+                      image: redis:7-alpine
+                      args:
+                        - redis-server
+                        - --maxmemory
+                        - 256mb
+                        - --maxmemory-policy
+                        - allkeys-lru
+                      ports:
+                        - containerPort: 6379
+                          name: redis
+                      readinessProbe:
+                        exec:
+                          command: ["redis-cli", "ping"]
+                        initialDelaySeconds: 5
+                        periodSeconds: 10
+                      livenessProbe:
+                        exec:
+                          command: ["redis-cli", "ping"]
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      resources:
+                        requests:
+                          cpu: 50m
+                          memory: 64Mi
+                        limits:
+                          cpu: 200m
+                          memory: 256Mi
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: redis
+              namespace: taskflow
+            spec:
+              type: ClusterIP
+              selector:
+                app: taskflow
+                component: redis
+              ports:
+                - name: redis
+                  port: 6379
+                  targetPort: 6379
+
+          # Backend API
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: backend
+              namespace: taskflow
+              labels:
+                app: taskflow
+                component: backend
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: taskflow
+                  component: backend
+              template:
+                metadata:
+                  labels:
+                    app: taskflow
+                    component: backend
+                  annotations:
+                    prometheus.io/scrape: "true"
+                    prometheus.io/port: "9100"
+                    prometheus.io/path: "/metrics"
+                spec:
+                  containers:
+                    - name: backend
+                      image: ghcr.io/draju1980/todo-app-backend:latest
+                      imagePullPolicy: Always
+                      command:
+                        - bash
+                        - -c
+                        - python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000
+                      ports:
+                        - containerPort: 8000
+                          name: http
+                        - containerPort: 9100
+                          name: metrics
+                      env:
+                        - name: POSTGRES_USER
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-user
+                        - name: POSTGRES_PASSWORD
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-password
+                        - name: POSTGRES_DB
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: postgres-db
+                        - name: DATABASE_URL
+                          value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/$(POSTGRES_DB)
+                        - name: REDIS_URL
+                          value: redis://redis:6379/0
+                        - name: JWT_SECRET
+                          valueFrom:
+                            secretKeyRef:
+                              name: taskflow-secrets
+                              key: jwt-secret
+                        - name: APP_VERSION
+                          value: "0.1.0"
+                        - name: DEBUG
+                          value: "true"
+                        - name: ENABLE_DEBUG_ENDPOINTS
+                          value: "true"
+                      livenessProbe:
+                        httpGet:
+                          path: /healthz
+                          port: http
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      readinessProbe:
+                        httpGet:
+                          path: /healthz
+                          port: http
+                        initialDelaySeconds: 10
+                        periodSeconds: 5
+                      resources:
+                        requests:
+                          cpu: 100m
+                          memory: 256Mi
+                        limits:
+                          cpu: 500m
+                          memory: 512Mi
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: backend
+              namespace: taskflow
+            spec:
+              type: ClusterIP
+              selector:
+                app: taskflow
+                component: backend
+              ports:
+                - name: http
+                  port: 8000
+                  targetPort: 8000
+                - name: metrics
+                  port: 9100
+                  targetPort: 9100
+
+          # Frontend Web UI
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: frontend
+              namespace: taskflow
+              labels:
+                app: taskflow
+                component: frontend
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: taskflow
+                  component: frontend
+              template:
+                metadata:
+                  labels:
+                    app: taskflow
+                    component: frontend
+                  annotations:
+                    prometheus.io/scrape: "true"
+                    prometheus.io/port: "9101"
+                    prometheus.io/path: "/metrics"
+                spec:
+                  containers:
+                    - name: frontend
+                      image: ghcr.io/draju1980/todo-app-frontend:latest
+                      imagePullPolicy: Always
+                      ports:
+                        - containerPort: 3000
+                          name: http
+                        - containerPort: 9101
+                          name: metrics
+                      env:
+                        - name: BACKEND_URL
+                          value: http://backend:8000
+                        - name: PORT
+                          value: "3000"
+                      livenessProbe:
+                        httpGet:
+                          path: /healthz
+                          port: http
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      readinessProbe:
+                        httpGet:
+                          path: /healthz
+                          port: http
+                        initialDelaySeconds: 10
+                        periodSeconds: 5
+                      resources:
+                        requests:
+                          cpu: 50m
+                          memory: 128Mi
+                        limits:
+                          cpu: 300m
+                          memory: 256Mi
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: frontend
+              namespace: taskflow
+            spec:
+              type: ClusterIP
+              selector:
+                app: taskflow
+                component: frontend
+              ports:
+                - name: http
+                  port: 3000
+                  targetPort: 3000
+                - name: metrics
+                  port: 9101
+                  targetPort: 9101
+
+          # Cloudflare Tunnel Ingress
+          - apiVersion: networking.k8s.io/v1
+            kind: Ingress
+            metadata:
+              name: taskflow
+              namespace: taskflow
+            spec:
+              ingressClassName: cloudflare-tunnel
+              rules:
+                - host: taskflow-{{ .Values.clusterName }}.{{ .Values.clusterDomain }}
+                  http:
+                    paths:
+                      - path: /api
+                        pathType: Prefix
+                        backend:
+                          service:
+                            name: backend
+                            port:
+                              number: 8000
+                      - path: /
+                        pathType: Prefix
+                        backend:
+                          service:
+                            name: frontend
+                            port:
+                              number: 3000

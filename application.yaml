@@ -3,17 +3,19 @@ kind: Application
 metadata:
   name: cluster-services
   namespace: argo-cd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   syncPolicy:
     syncOptions:
       - CreateNamespace=true
+      - ServerSideApply=true
   destination:
-    # namespace: DO-NOT-SET! Application is multi-namespaced.
     server: https://kubernetes.default.svc
   project: default
   source:
     path: .
     repoURL: https://github.com/draju1980/gitops-dev.git
-    targetRevision: main
+    targetRevision: master
     plugin:
       name: helmfile
