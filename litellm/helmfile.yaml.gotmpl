@@ -1,0 +1,293 @@
+---
+environments:
+  default:
+    values:
+      - clusterName: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clustername" }}
+        clusterDomain: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clusterdomain" }}
+        litellmMasterKey: {{ `ref+vault://secret/gitops/dev/litellm#/LITELLM_MASTER_KEY` }}
+        litellmSaltKey: {{ `ref+vault://secret/gitops/dev/litellm#/LITELLM_SALT_KEY` }}
+        postgresUser: {{ `ref+vault://secret/gitops/dev/litellm#/POSTGRES_USER` }}
+        postgresPassword: {{ `ref+vault://secret/gitops/dev/litellm#/POSTGRES_PASSWORD` }}
+        postgresDatabase: {{ `ref+vault://secret/gitops/dev/litellm#/POSTGRES_DB` }}
+
+---
+releases:
+  - name: litellm
+    namespace: litellm
+    forceNamespace: litellm
+    chart: "git::https://github.com/draju1980/helm-charts.git@raw?ref=master"
+    values:
+      - resources:
+          - apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: litellm
+
+          # LiteLLM Secrets
+          - apiVersion: v1
+            kind: Secret
+            metadata:
+              name: litellm-secrets
+              namespace: litellm
+            type: Opaque
+            stringData:
+              master-key: {{ .Values.litellmMasterKey | quote }}
+              salt-key: {{ .Values.litellmSaltKey | quote }}
+              postgres-user: {{ .Values.postgresUser | quote }}
+              postgres-password: {{ .Values.postgresPassword | quote }}
+              postgres-db: {{ .Values.postgresDatabase | quote }}
+
+          # LiteLLM Proxy Configuration (routes to native Mac GPU via k3d host)
+          - apiVersion: v1
+            kind: ConfigMap
+            metadata:
+              name: litellm-config
+              namespace: litellm
+            data:
+              config.yaml: |
+                model_list:
+                  # Native macOS Ollama (Metal GPU, small dev model ~400MB)
+                  - model_name: qwen2.5-0.5b
+                    litellm_params:
+                      model: ollama/qwen2.5:0.5b
+                      api_base: http://host.k3d.internal:11434
+
+                  # Optional: Native macOS mlx-lm (Metal GPU, small dev model)
+                  - model_name: mlx-local
+                    litellm_params:
+                      model: openai/mlx-community/Qwen2.5-0.5B-Instruct-4bit
+                      api_base: http://host.k3d.internal:8000/v1
+                      api_key: "not-needed"
+
+                general_settings:
+                  master_key: os.environ/LITELLM_MASTER_KEY
+                  database_url: os.environ/DATABASE_URL
+                  allow_requests_on_db_unavailable: true
+
+          # PostgreSQL Database (for Virtual Keys, Spend Tracking & Admin UI)
+          - apiVersion: v1
+            kind: PersistentVolumeClaim
+            metadata:
+              name: postgres-data
+              namespace: litellm
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              storageClassName: local-path
+              resources:
+                requests:
+                  storage: 1Gi
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: postgres
+              namespace: litellm
+              labels:
+                app: litellm
+                component: postgres
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: litellm
+                  component: postgres
+              template:
+                metadata:
+                  labels:
+                    app: litellm
+                    component: postgres
+                spec:
+                  containers:
+                    - name: postgres
+                      image: postgres:15-alpine
+                      ports:
+                        - containerPort: 5432
+                          name: postgres
+                      env:
+                        - name: POSTGRES_USER
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-user
+                        - name: POSTGRES_PASSWORD
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-password
+                        - name: POSTGRES_DB
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-db
+                        - name: PGDATA
+                          value: /var/lib/postgresql/data/pgdata
+                      readinessProbe:
+                        exec:
+                          command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\""]
+                        initialDelaySeconds: 5
+                        periodSeconds: 10
+                      livenessProbe:
+                        exec:
+                          command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\""]
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      resources:
+                        requests:
+                          cpu: 25m
+                          memory: 64Mi
+                        limits:
+                          cpu: 250m
+                          memory: 256Mi
+                      volumeMounts:
+                        - name: data
+                          mountPath: /var/lib/postgresql/data
+                  volumes:
+                    - name: data
+                      persistentVolumeClaim:
+                        claimName: postgres-data
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: postgres
+              namespace: litellm
+            spec:
+              type: ClusterIP
+              selector:
+                app: litellm
+                component: postgres
+              ports:
+                - name: postgres
+                  port: 5432
+                  targetPort: 5432
+
+          # LiteLLM Proxy
+          - apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: litellm
+              namespace: litellm
+              labels:
+                app: litellm
+                component: proxy
+            spec:
+              replicas: 1
+              selector:
+                matchLabels:
+                  app: litellm
+                  component: proxy
+              template:
+                metadata:
+                  labels:
+                    app: litellm
+                    component: proxy
+                spec:
+                  containers:
+                    - name: litellm
+                      image: ghcr.io/berriai/litellm:main-stable
+                      imagePullPolicy: IfNotPresent
+                      args:
+                        - --config
+                        - /app/config.yaml
+                        - --port
+                        - "4000"
+                      ports:
+                        - containerPort: 4000
+                          name: http
+                      env:
+                        - name: LITELLM_MASTER_KEY
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: master-key
+                        - name: LITELLM_SALT_KEY
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: salt-key
+                        - name: POSTGRES_USER
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-user
+                        - name: POSTGRES_PASSWORD
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-password
+                        - name: POSTGRES_DB
+                          valueFrom:
+                            secretKeyRef:
+                              name: litellm-secrets
+                              key: postgres-db
+                        - name: DATABASE_URL
+                          value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/$(POSTGRES_DB)
+                        - name: STORE_MODEL_IN_DB
+                          value: "True"
+                      startupProbe:
+                        httpGet:
+                          path: /health/liveliness
+                          port: http
+                        initialDelaySeconds: 10
+                        periodSeconds: 10
+                        failureThreshold: 30
+                      livenessProbe:
+                        httpGet:
+                          path: /health/liveliness
+                          port: http
+                        initialDelaySeconds: 15
+                        periodSeconds: 20
+                      readinessProbe:
+                        httpGet:
+                          path: /health/readiness
+                          port: http
+                        initialDelaySeconds: 15
+                        periodSeconds: 10
+                      resources:
+                        requests:
+                          cpu: 50m
+                          memory: 256Mi
+                        limits:
+                          cpu: 1000m
+                          memory: 2Gi
+                      volumeMounts:
+                        - name: config
+                          mountPath: /app/config.yaml
+                          subPath: config.yaml
+                  volumes:
+                    - name: config
+                      configMap:
+                        name: litellm-config
+          - apiVersion: v1
+            kind: Service
+            metadata:
+              name: litellm
+              namespace: litellm
+            spec:
+              type: ClusterIP
+              selector:
+                app: litellm
+                component: proxy
+              ports:
+                - name: http
+                  port: 4000
+                  targetPort: 4000
+
+          # Cloudflare Tunnel Ingress
+          - apiVersion: networking.k8s.io/v1
+            kind: Ingress
+            metadata:
+              name: litellm
+              namespace: litellm
+            spec:
+              ingressClassName: cloudflare-tunnel
+              rules:
+                - host: litellm-{{ .Values.clusterName }}.{{ .Values.clusterDomain }}
+                  http:
+                    paths:
+                      - path: /
+                        pathType: Prefix
+                        backend:
+                          service:
+                            name: litellm
+                            port:
+                              number: 4000

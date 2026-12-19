@@ -3,29 +3,45 @@ environments:
 # All below environment values from secrests are only for cluster services componets not for applications.
   default:
     values:
+      # Monitoring Solutions Configuration
+      # Edit the 'enabled' values below to enable/disable each monitoring solution
+      - monitoring:
+          datadog:
+            enabled: true  # Set to true to enable Datadog agent
+            apiKey: {{ `ref+vault://secret/gitops/dev/datadog#/api-key` }}
+            site: "datadoghq.com"
+            apmEnabled: true
+          grafanaCloud:
+            enabled: false  # Set to true to enable Grafana Cloud (alternative to Datadog)
+            token: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/k8stoken` }}
+            prometheus:
+              url: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/prometheusurl` }}
+              username: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/username` }}
+            loki:
+              url: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/lokiurl` }}
+              username: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/username` }}
+
+      # Infrastructure Configuration
       - ingressController:
           replicaCount: "{{ env "INGRESS_REPLICAS" | default 1 }}"
           cloudflared:
             replicaCount: "{{ env "CLOUDFLARED_REPLICAS" | default 1 }}"
             protocol: "{{ env "CLOUDFLARED_PROTOCOL" | default "auto" }}"
-      - cloudflare:
+        cloudflare:
           apitoken: {{ `ref+vault://secret/gitops/dev/cloudflare#/apiToken` }}
           accountid: {{ `ref+vault://secret/gitops/dev/cloudflare#/accountId` }}
-      - clusterName: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clustername" }}
+        clusterName: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clustername" }}
         domain: {{ fetchSecretValue "ref+vault://secret/gitops/dev/argocd#/clusterdomain" }}
-      - argocd:
+        argocd:
           adminpasswordhashed: {{ `ref+vault://secret/gitops/dev/argocd#/adminpasswordhashed` }}
-      - grafanaCloud:
-          token: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/k8stoken` }}
-          prometheus:
-            url: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/prometheusurl` }}
-            username: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/username` }}
-          loki:
-            url: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/lokiurl` }}
-            username: {{ `ref+vault://secret/gitops/dev/grafana-cloud#/username` }}
+
 ---
 helmfiles:
   - path: git::https://github.com/draju1980/gitops-cluster-services.git@/helmfile.yaml.gotmpl
 #  - path: ../gitops-cluster-services/helmfile.yaml.gotmpl
     values:
       - {{ .Values | toYaml | nindent 8 }}
+{{- if not (env "ARGOCD_APP_NAME") }}
+  - path: taskflow/helmfile.yaml.gotmpl
+  - path: litellm/helmfile.yaml.gotmpl
+{{- end }}
